@@ -21,6 +21,7 @@ ERROR = "invalid delivery batch"
 STAGES = ["parse", "canonical", "digest", "signature", "date", "policy", "settle"]
 METHODS = ("POST", "PUT")
 ALGORITHMS = ("hmac-sha256", "hmac-sha1")
+SIGNATURE_ALGORITHM = "hmac-sha256"
 REQUIRED_HEADERS = ("(request-target)", "digest", "date")
 SKEW_S = 60
 MAX_DELIVERIES = 512
@@ -37,7 +38,7 @@ def signature_limits(profile=DEFAULT_PROFILE):
     """Return the caps that a batch reviewed under this profile must obey."""
     if profile not in PROFILES:
         raise ValueError(ERROR)
-    entry = PROFILES[DEFAULT_PROFILE]
+    entry = PROFILES[profile]
     return {
         "profile": profile,
         "max_age_s": entry["max_age_s"],
@@ -48,16 +49,16 @@ def signature_limits(profile=DEFAULT_PROFILE):
 
 
 def _header_value(value):
-    return str(value).strip()
+    return " ".join(str(value).split())
 
 
-def _text(value, low, high):
-    text = str(value)
-    if not low <= len(text) <= high:
+def _text(value, allow_empty=False):
+    """Require a plain string; structural rules carry no length limits."""
+    if not isinstance(value, str):
         raise ValueError(ERROR)
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
+    if not allow_empty and not value:
         raise ValueError(ERROR)
-    return text
+    return value
 
 
 def parse_deliveries(document):
@@ -67,11 +68,13 @@ def parse_deliveries(document):
             text = bytes(document).decode("utf-8")
         except UnicodeDecodeError as exc:
             raise ValueError(ERROR) from exc
+    elif isinstance(document, str):
+        text = document
     else:
-        text = str(document)
+        raise ValueError(ERROR)
     try:
         raw = json.loads(text)
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, ValueError) as exc:
         raise ValueError(ERROR) from exc
     if not isinstance(raw, dict) or "deliveries" not in raw:
         raise ValueError(ERROR)
@@ -85,7 +88,7 @@ def parse_deliveries(document):
         for field in ("id", "actor", "method", "target", "headers", "body", "signature"):
             if field not in item:
                 raise ValueError(ERROR)
-        method = str(item["method"]).upper()
+        method = _text(item["method"])
         if method not in METHODS:
             raise ValueError(ERROR)
         headers = item["headers"]
@@ -104,20 +107,26 @@ def parse_deliveries(document):
         declared = block["headers"]
         if not isinstance(declared, list) or not declared:
             raise ValueError(ERROR)
-        names = [_text(name, 1, 64).lower() for name in declared]
+        names = []
+        for name in declared:
+            if not isinstance(name, str):
+                raise ValueError(ERROR)
+            names.append(_text(name).lower())
+        if not set(REQUIRED_HEADERS).issubset(names):
+            raise ValueError(ERROR)
         deliveries.append(
             {
-                "id": _text(item["id"], 1, 128),
-                "actor": _text(item["actor"], 8, 300),
+                "id": _text(item["id"]),
+                "actor": _text(item["actor"]),
                 "method": method,
-                "target": _text(item["target"], 1, 512),
+                "target": _text(item["target"]),
                 "headers": dict(headers),
                 "body": item["body"],
                 "signature": {
-                    "keyId": _text(block["keyId"], 8, 300),
-                    "algorithm": _text(block["algorithm"], 1, 32).lower(),
+                    "keyId": _text(block["keyId"]),
+                    "algorithm": _text(block["algorithm"]).lower(),
                     "headers": names,
-                    "value": _text(block["value"], 1, 200),
+                    "value": _text(block["value"]),
                 },
             }
         )
@@ -125,7 +134,7 @@ def parse_deliveries(document):
 
 
 def canonical_deliveries(record):
-    """Normalize header tables, order deliveries and fold repeats."""
+    """Normalize header tables, order deliveries by id and fold repeats."""
     deliveries = []
     for item in record["deliveries"]:
         headers = {str(name).lower(): _header_value(value) for name, value in item["headers"].items()}
@@ -137,7 +146,7 @@ def canonical_deliveries(record):
             {
                 "id": str(item["id"]),
                 "actor": str(item["actor"]),
-                "method": str(item["method"]).upper(),
+                "method": str(item["method"]),
                 "target": str(item["target"]),
                 "headers": headers,
                 "header_order": order,
@@ -147,8 +156,15 @@ def canonical_deliveries(record):
                 "algorithm": str(item["signature"]["algorithm"]).lower(),
             }
         )
-    deliveries.sort(key=lambda item: item["actor"])
-    return {"deliveries": deliveries}
+    deliveries.sort(key=lambda item: item["id"])
+    folded = []
+    for item in deliveries:
+        if folded and folded[-1]["id"] == item["id"]:
+            if folded[-1] == item:
+                continue
+            raise ValueError(ERROR)
+        folded.append(item)
+    return {"deliveries": folded}
 
 
 def delivery_digest(delivery):
@@ -164,6 +180,7 @@ def delivery_digest(delivery):
             "body": str(delivery["body"]),
             "key_id": str(delivery["key_id"]),
             "algorithm": str(delivery["algorithm"]),
+            "signature": str(delivery["signature"]),
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -194,7 +211,9 @@ def check_digest(delivery):
 
 
 def check_signature(delivery, key):
-    """Verify one HMAC signature over the canonical signing string."""
+    """Verify one HMAC-SHA256 signature over the canonical signing string."""
+    if str(delivery.get("algorithm", "")).lower() != SIGNATURE_ALGORITHM:
+        raise ValueError(ERROR)
     expected = hmac.new(
         bytes(key), signing_string(delivery).encode("utf-8"), hashlib.sha256
     ).digest()
@@ -221,9 +240,9 @@ def _date_epoch(value):
 
 def resolve_delivery(record, delivery_id):
     """Look up a delivery by its exact activity id."""
-    wanted = str(delivery_id)
+    wanted = delivery_id
     for delivery in record["deliveries"]:
-        if delivery["id"].startswith(wanted):
+        if delivery["id"] == wanted:
             return delivery
     raise KeyError(wanted)
 
@@ -263,6 +282,9 @@ def assess_deliveries(document, keys, now_s, profile=DEFAULT_PROFILE):
     result["stage"] = "signature"
     attempted.append("signature")
     for item in record["deliveries"]:
+        if item["algorithm"] != SIGNATURE_ALGORITHM:
+            result.update(reason="bad_signature", stages=list(attempted))
+            return result
         key = keys.get(item["key_id"])
         if key is None:
             result.update(reason="unknown_key", stages=list(attempted))
@@ -275,12 +297,16 @@ def assess_deliveries(document, keys, now_s, profile=DEFAULT_PROFILE):
     result["stage"] = "date"
     attempted.append("date")
     for item in record["deliveries"]:
-        epoch = _date_epoch(item["headers"].get("date", ""))
+        try:
+            epoch = _date_epoch(item["headers"].get("date", ""))
+        except ValueError:
+            result.update(reason="bad_date", stages=list(attempted))
+            return result
         age = int(now_s) - epoch
         if epoch > int(now_s) + SKEW_S:
             result.update(reason="future_delivery", stages=list(attempted))
             return result
-        if age > caps["max_age_s"] * 2:
+        if age > caps["max_age_s"]:
             result.update(reason="stale_delivery", stages=list(attempted))
             return result
     result["stage"] = "policy"
@@ -289,7 +315,7 @@ def assess_deliveries(document, keys, now_s, profile=DEFAULT_PROFILE):
         result.update(reason="too_many_deliveries", stages=list(attempted))
         return result
     for item in record["deliveries"]:
-        if len(item["body"].encode("utf-8")) >= caps["max_body"]:
+        if len(item["body"].encode("utf-8")) > caps["max_body"]:
             result.update(reason="body_too_large", stages=list(attempted))
             return result
     result["stage"] = "settle"
